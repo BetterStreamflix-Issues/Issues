@@ -32,9 +32,9 @@ concurrency:
 jobs:
   build:
     name: Build unsigned IPA on macOS
-    # macOS 15 runners currently have better hosted-runner availability than the
-    # newest macOS 26 arm64 pool, while still carrying the Xcode 26 toolchain.
-    runs-on: macos-15
+    # The free arm64 macOS pool is currently capacity-constrained. Intel macOS 15
+    # runners have much better availability and still carry the Xcode 26 toolchain.
+    runs-on: macos-15-intel
 
     env:
       CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
