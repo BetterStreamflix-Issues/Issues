@@ -19,6 +19,14 @@ on:
         description: "Publish this build as a git.gay release/update-feed entry"
         required: false
         default: "false"
+      runner_label:
+        description: "GitHub-hosted macOS runner label"
+        required: false
+        default: "macos-15-intel"
+      acquisition_retry:
+        description: "Runner-pool rotation attempt number"
+        required: false
+        default: "0"
   repository_dispatch:
     types: [betterstreamflix-ios-build]
 
@@ -30,11 +38,115 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  runner-acquisition-watchdog:
+    name: Rotate runner pool if acquisition stalls
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    env:
+      CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+      INPUT_REF: ${{ github.event.inputs.ref }}
+      INPUT_SHA: ${{ github.event.inputs.sha }}
+      INPUT_VERSION: ${{ github.event.inputs.version }}
+      INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
+      INPUT_RUNNER_LABEL: ${{ github.event.inputs.runner_label }}
+      INPUT_ACQUISITION_RETRY: ${{ github.event.inputs.acquisition_retry }}
+    steps:
+      - name: Re-dispatch on another macOS pool after three queued minutes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          time.sleep(180)
+
+          repo = "BetterStreamflix-Issues/Issues"
+          run_id = os.environ["RUN_ID"]
+          payload = json.loads(os.environ.get("CLIENT_PAYLOAD") or "{}")
+          current_label = payload.get("runner_label") or os.environ.get("INPUT_RUNNER_LABEL") or "macos-15-intel"
+          raw_retry = payload.get("acquisition_retry") or os.environ.get("INPUT_ACQUISITION_RETRY") or "0"
+          try:
+              acquisition_retry = int(raw_retry)
+          except (TypeError, ValueError):
+              acquisition_retry = 0
+
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "BetterStreamflix-iOS-CI",
+          }
+
+          def request(method, path, data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{path}",
+                  data=body,
+                  headers=headers,
+                  method=method,
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  raw = response.read()
+                  return response.status, json.loads(raw) if raw else {}
+
+          _, jobs_payload = request("GET", f"/actions/runs/{run_id}/jobs")
+          build_jobs = [
+              job for job in jobs_payload.get("jobs", [])
+              if job.get("name") == "Build unsigned IPA on macOS"
+          ]
+          build_job = build_jobs[0] if build_jobs else {}
+          if build_job.get("runner_name") or build_job.get("steps") or build_job.get("status") != "queued":
+              print("macOS build was acquired or is no longer queued; no runner rotation needed.")
+              raise SystemExit(0)
+          if acquisition_retry >= 4:
+              print("Runner rotation limit reached; leaving the current queued build in place.")
+              raise SystemExit(0)
+
+          labels = ["macos-15-intel", "macos-15", "macos-26-intel", "macos-26"]
+          if current_label in labels:
+              next_label = labels[(labels.index(current_label) + 1) % len(labels)]
+          else:
+              next_label = labels[0]
+
+          publish_raw = os.environ.get("INPUT_PUBLISH_RELEASE")
+          if publish_raw in (None, ""):
+              publish_raw = payload.get("publish_release", False)
+          publish_release = str(publish_raw).lower() == "true" if isinstance(publish_raw, str) else bool(publish_raw)
+          next_payload = {
+              "ref": os.environ.get("INPUT_REF") or payload.get("ref") or "main",
+              "sha": os.environ.get("INPUT_SHA") or payload.get("sha") or "",
+              "tag": payload.get("tag") or "",
+              "version": os.environ.get("INPUT_VERSION") or payload.get("version") or "",
+              "publish_release": publish_release,
+              "runner_label": next_label,
+              "acquisition_retry": acquisition_retry + 1,
+          }
+          status, _ = request("POST", "/dispatches", {
+              "event_type": "betterstreamflix-ios-build",
+              "client_payload": next_payload,
+          })
+          print(f"Dispatched replacement build on {next_label} (API {status}).")
+
+          try:
+              status, _ = request("POST", f"/actions/runs/{run_id}/cancel", {})
+              print(f"Cancelled stalled run {run_id} after replacement dispatch (API {status}).")
+          except urllib.error.HTTPError as error:
+              print(f"Replacement was dispatched; cancellation of the old run returned {error.code}.")
+          PY
+
   build:
     name: Build unsigned IPA on macOS
-    # The free arm64 macOS pool is currently capacity-constrained. Intel macOS 15
-    # runners have much better availability and still carry the Xcode 26 toolchain.
-    runs-on: macos-15-intel
+    # The watchdog rotates through the free hosted macOS pools when GitHub cannot
+    # acquire a runner. Intel macOS 15 is tried first because it currently has the
+    # best availability; every pool still uses an Xcode 26 toolchain.
+    runs-on: ${{ github.event.client_payload.runner_label || github.event.inputs.runner_label || 'macos-15-intel' }}
 
     env:
       CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}

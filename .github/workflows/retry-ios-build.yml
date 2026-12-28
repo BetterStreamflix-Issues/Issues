@@ -50,7 +50,10 @@ jobs:
                   return response.status, json.loads(raw) if raw else {}
 
           _, jobs_payload = request("GET", f"/actions/runs/{run_id}/jobs")
-          jobs = jobs_payload.get("jobs", [])
+          jobs = [
+              job for job in jobs_payload.get("jobs", [])
+              if job.get("name") == "Build unsigned IPA on macOS"
+          ]
           zero_step_acquisition_failure = bool(jobs) and all(
               not job.get("runner_name") and not job.get("steps")
               for job in jobs
