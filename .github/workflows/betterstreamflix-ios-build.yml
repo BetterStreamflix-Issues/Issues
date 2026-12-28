@@ -32,7 +32,9 @@ concurrency:
 jobs:
   build:
     name: Build unsigned IPA on macOS
-    runs-on: macos-latest
+    # Intel macOS runners currently have much better availability than the arm64 pool.
+    # Xcode 26 is also the version line verified for this project.
+    runs-on: macos-26-intel
 
     env:
       CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
@@ -75,7 +77,9 @@ jobs:
           git clone --depth 1 --branch "$SOURCE_REF" https://git.gay/BetterStreamflix/BetterStreamflix-iOS.git source
           cd source
           if [ -n "$SOURCE_SHA" ]; then
-            git fetch --depth 1 origin "$SOURCE_SHA"
+            if ! git cat-file -e "$SOURCE_SHA^{commit}" 2>/dev/null; then
+              git fetch --depth 1 origin "$SOURCE_SHA"
+            fi
             git checkout --detach "$SOURCE_SHA"
           fi
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
