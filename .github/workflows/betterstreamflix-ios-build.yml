@@ -220,6 +220,12 @@ jobs:
           if not release_id:
               raise RuntimeError("git.gay release did not return an id")
 
+          status, assets = request("GET", f"/releases/{release_id}/assets")
+          if isinstance(assets, list):
+              for asset in assets:
+                  if asset.get("name") == ipa_name and asset.get("id"):
+                      request("DELETE", f"/releases/assets/{asset['id']}")
+
           upload_headers = {
               "Authorization": "token " + token,
               "Accept": "application/json",
