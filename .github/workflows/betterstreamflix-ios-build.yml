@@ -1,0 +1,297 @@
+name: BetterStreamflix iOS unsigned IPA builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "git.gay branch or tag to build"
+        required: false
+        default: "main"
+      sha:
+        description: "Optional exact git.gay commit SHA"
+        required: false
+        default: ""
+      version:
+        description: "Marketing version override (default: version from project.yml)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish this build as a git.gay release/update-feed entry"
+        required: false
+        default: "false"
+  repository_dispatch:
+    types: [betterstreamflix-ios-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: betterstreamflix-ios-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA on macOS
+    runs-on: macos-latest
+
+    env:
+      CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+      INPUT_REF: ${{ github.event.inputs.ref }}
+      INPUT_SHA: ${{ github.event.inputs.sha }}
+      INPUT_VERSION: ${{ github.event.inputs.version }}
+      INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
+
+    steps:
+      - name: Resolve source revision
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          import re
+
+          payload = json.loads(os.environ.get("CLIENT_PAYLOAD") or "{}")
+          ref = os.environ.get("INPUT_REF") or payload.get("ref") or "main"
+          sha = os.environ.get("INPUT_SHA") or payload.get("sha") or ""
+          version = os.environ.get("INPUT_VERSION") or payload.get("version") or ""
+          tag = payload.get("tag") or ""
+          publish = os.environ.get("INPUT_PUBLISH_RELEASE") or str(payload.get("publish_release") or "")
+          if ref.startswith("refs/heads/"):
+              ref = ref.removeprefix("refs/heads/")
+          if ref.startswith("refs/tags/"):
+              tag = ref.removeprefix("refs/tags/")
+              ref = tag
+          if tag and not publish:
+              publish = "true"
+          print(f"SOURCE_REF={ref}")
+          print(f"SOURCE_SHA={sha}")
+          print(f"VERSION_OVERRIDE={version}")
+          print(f"TAG_NAME={tag}")
+          print(f"PUBLISH_RELEASE={'true' if str(publish).lower() == 'true' else 'false'}")
+          PY
+
+      - name: Clone git.gay source
+        run: |
+          rm -rf source
+          git clone --depth 1 --branch "$SOURCE_REF" https://git.gay/BetterStreamflix/BetterStreamflix-iOS.git source
+          cd source
+          if [ -n "$SOURCE_SHA" ]; then
+            git fetch --depth 1 origin "$SOURCE_SHA"
+            git checkout --detach "$SOURCE_SHA"
+          fi
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='Building %h %s'
+
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+      - name: Inject client API configuration
+        env:
+          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+          SUBDL_API_KEY: ${{ secrets.SUBDL_API_KEY }}
+        run: |
+          cd source
+          PLIST="BetterStreamflix/Resources/Info.plist"
+          if [ -n "$TMDB_READ_ACCESS_TOKEN" ]; then
+            /usr/libexec/PlistBuddy -c "Set :TMDBReadAccessToken $TMDB_READ_ACCESS_TOKEN" "$PLIST"
+          fi
+          if [ -n "$SUBDL_API_KEY" ]; then
+            /usr/libexec/PlistBuddy -c "Set :SubDLAPIKey $SUBDL_API_KEY" "$PLIST"
+          fi
+
+      - name: Resolve build version
+        run: |
+          cd source
+          VERSION="$VERSION_OVERRIDE"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(sed -nE 's/.*MARKETING_VERSION: ([0-9]+(\.[0-9]+){0,2}).*/\1/p' project.yml | head -1)"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "Could not resolve MARKETING_VERSION from project.yml" >&2
+            exit 1
+          fi
+          echo "BUILD_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Resolved version $VERSION"
+
+      - name: Build unsigned IPA
+        run: |
+          cd source
+          set -o pipefail
+          BUILD_VERSION="$BUILD_VERSION" BUILD_NUMBER="$GITHUB_RUN_NUMBER" bash build-unsigned-ipa.sh 2>&1 | tee ../build-output.log
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          find source/build/unsigned-ipa -name '*.ipa' -type f -exec cp {} dist/ \;
+          test -n "$(find dist -name '*.ipa' -type f | head -1)"
+          shasum -a 256 dist/*.ipa > dist/SHA256SUMS
+          ls -lh dist
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterStreamflix-${{ env.BUILD_VERSION }}-unsigned-ipa-${{ github.run_number }}
+          path: |
+            dist/*.ipa
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterStreamflix-iOS-build-log-${{ github.run_number }}
+          path: build-output.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish git.gay release and update feed
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GIT_GAY_TOKEN: ${{ secrets.GIT_GAY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$BUILD_VERSION"
+          TAG="$TAG_NAME"
+          if [ -z "$TAG" ]; then
+            TAG="v$VERSION"
+          fi
+          IPA_PATH="$(find dist -name '*.ipa' -type f | head -1)"
+          IPA_NAME="$(basename "$IPA_PATH")"
+          export VERSION TAG IPA_PATH IPA_NAME GIT_GAY_TOKEN
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          api = "https://git.gay/api/v1/repos/BetterStreamflix/BetterStreamflix-iOS"
+          token = os.environ["GIT_GAY_TOKEN"]
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          ipa_path = Path(os.environ["IPA_PATH"])
+          ipa_name = os.environ["IPA_NAME"]
+          headers = {
+              "Authorization": "token " + token,
+              "Accept": "application/json",
+              "Content-Type": "application/json",
+              "User-Agent": "BetterStreamflix-iOS-CI",
+          }
+
+          def request(method, path, data=None, binary=None, content_type=None):
+              body = binary if binary is not None else (json.dumps(data).encode() if data is not None else None)
+              req_headers = dict(headers)
+              if content_type:
+                  req_headers["Content-Type"] = content_type
+              req = urllib.request.Request(api + path, data=body, headers=req_headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      raw = response.read()
+                      return response.status, json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return 404, {}
+                  detail = (error.read() or b"")[:500].decode(errors="replace")
+                  raise RuntimeError(f"git.gay API {method} {path} failed with {error.code}: {detail}")
+
+          notes_path = Path("source") / f"RELEASE_NOTES_{version}.md"
+          notes = notes_path.read_text() if notes_path.exists() else f"BetterStreamflix iOS {version}"
+          status, release = request("GET", f"/releases/tags/{tag}")
+          if status == 404:
+              status, release = request("POST", "/releases", {
+                  "tag_name": tag,
+                  "target_commitish": os.environ.get("SOURCE_COMMIT") or "main",
+                  "name": f"BetterStreamflix iOS {version}",
+                  "body": notes,
+                  "draft": False,
+                  "prerelease": False,
+              })
+          release_id = release.get("id")
+          if not release_id:
+              raise RuntimeError("git.gay release did not return an id")
+
+          upload_headers = {
+              "Authorization": "token " + token,
+              "Accept": "application/json",
+              "Content-Type": "application/octet-stream",
+              "User-Agent": "BetterStreamflix-iOS-CI",
+          }
+          upload_req = urllib.request.Request(
+              f"{api}/releases/{release_id}/assets?name={urllib.parse.quote(ipa_name)}",
+              data=ipa_path.read_bytes(),
+              headers=upload_headers,
+              method="POST",
+          )
+          with urllib.request.urlopen(upload_req, timeout=300) as response:
+              if response.status not in (200, 201):
+                  raise RuntimeError(f"IPA upload failed with {response.status}")
+
+          print(f"Published git.gay release {tag} with {ipa_name}")
+          PY
+
+          rm -rf feed-repo
+          mkdir feed-repo
+          cd feed-repo
+          git init -q
+          cat > git-askpass.sh <<'SH'
+          #!/bin/sh
+          case "$1" in
+          *Username*) printf '%s\n' 'BetterStreamflix' ;;
+          *Password*) printf '%s\n' "$GIT_GAY_TOKEN" ;;
+          *) printf '\n' ;;
+          esac
+          SH
+          chmod 700 git-askpass.sh
+          export GIT_ASKPASS="$PWD/git-askpass.sh"
+          export GIT_TERMINAL_PROMPT=0
+          git remote add origin https://git.gay/BetterStreamflix/BetterStreamflix-iOS.git
+          if git fetch --depth 1 origin update-feed 2>/dev/null; then
+            git checkout -q -b update-feed FETCH_HEAD
+          else
+            git checkout -q --orphan update-feed
+          fi
+          mkdir -p ios
+          export RUN_NUMBER="$GITHUB_RUN_NUMBER"
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          notes_path = Path("../source") / f"RELEASE_NOTES_{version}.md"
+          notes = notes_path.read_text() if notes_path.exists() else f"BetterStreamflix iOS {version}"
+          latest = {
+              "version": version,
+              "build": os.environ.get("RUN_NUMBER") or "1",
+              "releasedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+              "notes": notes,
+              "releasePageUrl": f"https://git.gay/BetterStreamflix/BetterStreamflix-iOS/releases/tag/{tag}",
+              "ipaAssetName": os.environ["IPA_NAME"],
+          }
+          latest_path = Path("ios/latest.json")
+          releases_path = Path("ios/releases.json")
+          latest_path.write_text(json.dumps(latest, indent=2) + "\n")
+          releases = []
+          if releases_path.exists():
+              try:
+                  releases = json.loads(releases_path.read_text())
+              except json.JSONDecodeError:
+                  releases = []
+          releases = [item for item in releases if item.get("version") != version]
+          releases.insert(0, latest)
+          releases_path.write_text(json.dumps(releases[:50], indent=2) + "\n")
+          PY
+          git config user.name "BetterStreamflix"
+          git config user.email "betterstreamflix@noreply.localhost"
+          git add ios/latest.json ios/releases.json
+          git commit -q -m "Publish iOS update feed $TAG" || true
+          git push -q origin HEAD:update-feed
+          rm -f git-askpass.sh
