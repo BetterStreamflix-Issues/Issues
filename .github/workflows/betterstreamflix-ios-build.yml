@@ -32,9 +32,9 @@ concurrency:
 jobs:
   build:
     name: Build unsigned IPA on macOS
-    # Intel macOS runners currently have much better availability than the arm64 pool.
-    # Xcode 26 is also the version line verified for this project.
-    runs-on: macos-26-intel
+    # macOS 15 runners currently have better hosted-runner availability than the
+    # newest macOS 26 arm64 pool, while still carrying the Xcode 26 toolchain.
+    runs-on: macos-15
 
     env:
       CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
@@ -87,9 +87,23 @@ jobs:
 
       - name: Select Xcode
         run: |
-          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
-            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcode_app=""
+          for candidate in \
+            /Applications/Xcode_26.6.app \
+            /Applications/Xcode_26.5.app \
+            /Applications/Xcode_26.4.1.app \
+            /Applications/Xcode_26.3.app \
+            /Applications/Xcode.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then
+              xcode_app="$candidate"
+              break
+            fi
+          done
+          if [ -z "$xcode_app" ]; then
+            echo "No Xcode installation found" >&2
+            exit 1
           fi
+          sudo xcode-select -s "$xcode_app/Contents/Developer"
           xcodebuild -version
 
       - name: Inject client API configuration
